@@ -1,88 +1,912 @@
 
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-<title>BUCKO ORACLE</title>
+<meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BUCKO ORACLE V6 SYNC</title>
 <style>
 body {
     background: #101018;
     color: white;
-    font-family: Arial;
+    font-family: Arial, sans-serif;
     text-align: center;
-    padding: 30px;
+    padding: 20px;
+}
+.panel {
+    max-width: 550px;
+    margin: auto;
+    background: #1c1c29;
+    padding: 20px;
+    border-radius: 15px;
 }
 input, button {
-    padding: 15px;
-    margin: 10px;
-    width: 80%;
-    max-width: 400px;
-    font-size: 18px;
+    box-sizing: border-box;
+    width: 95%;
+    padding: 14px;
+    margin: 7px;
     border-radius: 8px;
+    font-size: 17px;
 }
 button {
-    background: #22c55e;
-    color: black;
+    border: none;
     font-weight: bold;
+    cursor: pointer;
 }
+.green { background: #22c55e; }
+.red { background: #ef4444; }
+.blue { background: #38bdf8; }
+#signal {
+    padding: 18px;
+    background: #333344;
+    border-radius: 10px;
+}
+table {
+    width: 100%;
+    border-collapse: collapse;
+}
+td {
+    padding: 10px;
+    border-bottom: 1px solid #444;
+}
+#log {
+    white-space: pre-wrap;
+    text-align: left;
+    max-height: 200px;
+    overflow: auto;
+    font-size: 13px;
+}
+small { color: #aaa; }
 </style>
 </head>
 <body>
 
-<h1>BUCKO ORACLE</h1>
-<h2>Telegram Connection Test</h2>
+<h1>BUCKO ORACLE V6 SYNC</h1>
+<p>COINBASE BTCUSD | 1M | PAPER TEST</p>
+
+<div class="panel">
 
 <input id="token" type="password"
-placeholder="Telegram Bot Token">
+placeholder="Telegram Bot Token"
+autocomplete="off">
 
 <input id="chat" type="password"
-placeholder="Telegram Chat ID">
+placeholder="Telegram Chat ID"
+autocomplete="off">
 
-<button onclick="sendTest()">
-SEND TEST SIGNAL
+<button class="green" onclick="start()">
+START MONITORING
 </button>
 
-<p id="status">Waiting for connection</p>
+<button class="red" onclick="stop()">
+STOP MONITORING
+</button>
+
+<button class="blue" onclick="test()">
+TEST NOTIFICATION
+</button>
+
+<h2 id="signal">OFFLINE</h2>
+
+<table>
+<tr><td>BTC Price</td><td id="price">--</td></tr>
+<tr><td>Proxy Target</td><td id="target">--</td></tr>
+<tr><td>Time Left</td><td id="clock">--</td></tr>
+<tr><td>YES Model</td><td id="yes">--</td></tr>
+<tr><td>NO Model</td><td id="no">--</td></tr>
+<tr><td>Quality YES / NO</td><td id="quality">--</td></tr>
+<tr><td>Price Feeds</td><td id="feeds">--</td></tr>
+<tr><td>Volatility</td><td id="vol">--</td></tr>
+<tr><td>Supply / Demand</td><td id="zones">--</td></tr>
+<tr><td>Max YES / NO</td><td id="max">--</td></tr>
+<tr><td>Notifications</td><td id="count">0</td></tr>
+</table>
+
+<p id="status">Monitoring stopped</p>
+<div id="log"></div>
+
+<small>
+Experimental TradingView V6 adaptation.
+Proxy settlement data. Unvalidated probabilities.
+Paper testing only. Keep this tab active.
+</small>
+
+</div>
 
 <script>
-async function sendTest() {
-    const token = document.getElementById("token").value.trim();
-    const chat = document.getElementById("chat").value.trim();
-    const status = document.getElementById("status");
+"use strict";
+
+const $ = id => document.getElementById(id);
+
+const CFG = Object.freeze({
+    minProb: 0.80,
+    minScore: 75,
+    confirmBars: 2,
+    entryMinute: 4,
+    lateCutoff: 180,
+    maxGap: 0.06,
+    basisError: 15,
+    fee: 0.02,
+    edge: 0.10,
+    safety: 0.05,
+    volLength: 60,
+    maxVolRatio: 2,
+    pivotLength: 5,
+    zoneWidth: 0.4,
+    maxZones: 5
+});
+
+let running = false;
+let busy = false;
+let timer = null;
+let generation = 0;
+let lastBar = -1;
+let sentWindow = -1;
+let count = 0;
+
+function log(message) {
+    $("log").textContent =
+        new Date().toLocaleTimeString() +
+        " | " + message + "\n" +
+        $("log").textContent.slice(0, 5000);
+}
+
+function verdict(message, color) {
+    $("signal").textContent = message;
+    $("signal").style.background = color;
+}
+
+async function json(url) {
+    const controller = new AbortController();
+    const timeout = setTimeout(
+        () => controller.abort(), 15000
+    );
+
+    try {
+        const response = await fetch(url, {
+            cache: "no-store",
+            signal: controller.signal
+        });
+
+        if (!response.ok) {
+            throw new Error("HTTP " + response.status);
+        }
+
+        return await response.json();
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+async function telegram(message) {
+    const token = $("token").value.trim();
+    const chat = $("chat").value.trim();
 
     if (!token || !chat) {
-        status.textContent = "Enter both credentials";
+        throw new Error("Missing credentials");
+    }
+
+    const response = await fetch(
+        "https://api.telegram.org/bot" +
+        token + "/sendMessage",
+        {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                chat_id: chat,
+                text: message
+            })
+        }
+    );
+
+    const data = await response.json();
+
+    if (!data.ok) {
+        throw new Error("Telegram rejected message");
+    }
+}
+
+async function test() {
+    try {
+        await telegram(
+            "BUCKO ORACLE V6 SYNC: Connected. " +
+            "Test only, not a trading signal."
+        );
+        log("Telegram test successful");
+    } catch {
+        log("Telegram test failed");
+    }
+}
+
+function mean(a) {
+    return a.reduce((x,y) => x+y, 0) / a.length;
+}
+
+function median(a,b,c) {
+    return [a,b,c].sort((x,y) => x-y)[1];
+}
+
+function stdev(a) {
+    const m = mean(a);
+    return Math.sqrt(
+        mean(a.map(x => (x-m)**2))
+    );
+}
+
+function emaSeries(a,n) {
+    const k = 2/(n+1);
+    let v = a[0];
+
+    return a.map((x,i) => {
+        if (i > 0) v = x*k + v*(1-k);
+        return v;
+    });
+}
+
+function rmaSeries(a,n) {
+    const result = Array(a.length).fill(NaN);
+
+    if (a.length < n) return result;
+
+    let v = mean(a.slice(0,n));
+    result[n-1] = v;
+
+    for (let i=n; i<a.length; i++) {
+        v = (v*(n-1)+a[i])/n;
+        result[i] = v;
+    }
+
+    return result;
+}
+
+function atrSeries(a,n) {
+    const tr = a.map((x,i) => {
+        if (i === 0) return x.h-x.l;
+
+        return Math.max(
+            x.h-x.l,
+            Math.abs(x.h-a[i-1].c),
+            Math.abs(x.l-a[i-1].c)
+        );
+    });
+
+    return rmaSeries(tr,n);
+}
+
+function rsiSeries(a,n) {
+    const changes = a.slice(1).map(
+        (x,i) => x-a[i]
+    );
+
+    const gains = rmaSeries(
+        changes.map(x => Math.max(x,0)),n
+    );
+
+    const losses = rmaSeries(
+        changes.map(x => Math.max(-x,0)),n
+    );
+
+    return [NaN,...gains.map((g,i) => {
+        const l = losses[i];
+
+        if (!Number.isFinite(g) ||
+            !Number.isFinite(l)) return NaN;
+
+        if (l === 0 && g === 0) return 50;
+        if (l === 0) return 100;
+
+        return 100-100/(1+g/l);
+    })];
+}
+
+function cdf(z) {
+    const x = Math.abs(z);
+    const t = 1/(1+0.2316419*x);
+
+    const p = 0.3989423 *
+        Math.exp(-x*x/2)*t*
+        (0.3193815+t*
+        (-0.3565638+t*
+        (1.781478+t*
+        (-1.821256+t*1.330274))));
+
+    return z >= 0 ? 1-p : p;
+}
+
+function candle(t,o,h,l,c,v) {
+    return {
+        t:Number(t),
+        o:Number(o),
+        h:Number(h),
+        l:Number(l),
+        c:Number(c),
+        v:Number(v)
+    };
+}
+
+function avg(x) {
+    return (x.o+x.h+x.l+x.c)/4;
+}
+
+function valid(x) {
+    return Object.values(x).every(Number.isFinite)
+        && x.c > 0 && x.v >= 0;
+}
+
+async function coinbase(granularity,start,end) {
+    let url =
+        "https://api.exchange.coinbase.com" +
+        "/products/BTC-USD/candles?granularity=" +
+        granularity;
+
+    if (start !== undefined) {
+        url += "&start=" + encodeURIComponent(
+            new Date(start*1000).toISOString()
+        );
+
+        url += "&end=" + encodeURIComponent(
+            new Date(end*1000).toISOString()
+        );
+    }
+
+    const data = await json(url);
+
+    if (!Array.isArray(data)) {
+        throw new Error("Coinbase data invalid");
+    }
+
+    return data.map(x =>
+        candle(x[0],x[3],x[2],x[1],x[4],x[5])
+    ).filter(valid);
+}
+
+async function feeds() {
+    const now = Math.floor(Date.now()/1000);
+    const end = Math.floor(now/60)*60;
+    const day = Math.floor(now/86400)*86400;
+
+    const start = Math.min(day,end-300*60);
+
+    const jobs = [];
+
+    for (let t=start; t<end; t+=299*60) {
+        jobs.push(
+            coinbase(60,t,Math.min(t+299*60,end))
+        );
+    }
+
+    const [chunks,k,b,z] = await Promise.all([
+        Promise.all(jobs),
+        json(
+            "https://api.kraken.com/0/public/OHLC" +
+            "?pair=XBTUSD&interval=1"
+        ),
+        json(
+            "https://www.bitstamp.net/api/v2/ohlc/" +
+            "btcusd/?step=60&limit=720"
+        ),
+        coinbase(900)
+    ]);
+
+    const key = Object.keys(k.result || {})
+        .find(x => x !== "last");
+
+    if (!key || !b.data || !b.data.ohlc) {
+        throw new Error("Exchange data invalid");
+    }
+
+    const a = [...new Map(
+        chunks.flat().map(x => [x.t,x])
+    ).values()].filter(x => x.t+60<=now)
+        .sort((x,y) => x.t-y.t);
+
+    const km = new Map(
+        k.result[key].map(x => {
+            const c = candle(
+                x[0],x[1],x[2],x[3],x[4],x[6]
+            );
+            return [c.t,c];
+        }).filter(x => valid(x[1]))
+    );
+
+    const bm = new Map(
+        b.data.ohlc.map(x => {
+            const c = candle(
+                x.timestamp,x.open,x.high,
+                x.low,x.close,x.volume
+            );
+            return [c.t,c];
+        }).filter(x => valid(x[1]))
+    );
+
+    const merged = a.filter(x =>
+        km.has(x.t) && bm.has(x.t)
+    ).map(x => {
+        const y = km.get(x.t);
+        const w = bm.get(x.t);
+
+        return {
+            t:x.t,
+            a:x,
+            b:y,
+            c:w,
+            price:median(x.c,y.c,w.c),
+            avg:median(avg(x),avg(y),avg(w))
+        };
+    });
+
+    return {
+        a,
+        merged,
+        htf:z.filter(x => x.t+900<=now)
+            .sort((x,y) => x.t-y.t)
+    };
+}
+
+function buildZones(htf,minutes,until) {
+    const supply = [];
+    const demand = [];
+    const atr = atrSeries(htf,14);
+    const events = [];
+    const n = CFG.pivotLength;
+
+    for (let i=n; i+n<htf.length; i++) {
+        const p = htf[i];
+        const confirmed = i+n;
+        const width = atr[confirmed]*CFG.zoneWidth;
+
+        if (!Number.isFinite(width)) continue;
+
+        const time = htf[confirmed].t+900;
+
+        if (time > until) continue;
+
+        const left = htf.slice(i-n,i);
+        const right = htf.slice(i+1,i+n+1);
+
+        const high =
+            left.every(x => p.h>=x.h) &&
+            right.every(x => p.h>x.h);
+
+        const low =
+            left.every(x => p.l<=x.l) &&
+            right.every(x => p.l<x.l);
+
+        if (high) events.push({
+            time,
+            side:"supply",
+            top:p.h+width,
+            bottom:p.h
+        });
+
+        if (low) events.push({
+            time,
+            side:"demand",
+            top:p.l,
+            bottom:p.l-width
+        });
+    }
+
+    events.sort((x,y) => x.time-y.time);
+
+    let j=0;
+
+    function addEvent(e) {
+        const list =
+            e.side==="supply" ? supply : demand;
+
+        list.push(e);
+
+        if (list.length>CFG.maxZones) {
+            list.shift();
+        }
+    }
+
+    for (const bar of minutes) {
+        if (bar.t>until) break;
+
+        while (j<events.length &&
+               events[j].time<=bar.t) {
+            addEvent(events[j++]);
+        }
+
+        for (let i=supply.length-1;i>=0;i--) {
+            if (bar.c>supply[i].top) {
+                supply.splice(i,1);
+            }
+        }
+
+        for (let i=demand.length-1;i>=0;i--) {
+            if (bar.c<demand[i].bottom) {
+                demand.splice(i,1);
+            }
+        }
+    }
+
+    return {supply,demand};
+}
+
+function evaluate(data,bar) {
+    const bars = data.merged.filter(
+        x => x.t<=bar.t
+    );
+
+    const primary = data.a.filter(
+        x => x.t<=bar.t
+    );
+
+    if (bars.length<100 ||
+        primary.length<100) {
+        throw new Error("Not enough history");
+    }
+
+    const recent = bars.slice(-100);
+
+    for (let i=1;i<recent.length;i++) {
+        if (recent[i].t-recent[i-1].t!==60) {
+            throw new Error("Missing feed candles");
+        }
+    }
+
+    const windowStart =
+        Math.floor(bar.t/900)*900;
+
+    const targetBar = bars.find(
+        x => x.t===windowStart-60
+    );
+
+    if (!targetBar) {
+        throw new Error("Missing target");
+    }
+
+    const target = targetBar.avg;
+    const price = bar.price;
+    const remaining = windowStart+900-bar.t-60;
+    const elapsed = 900-remaining;
+
+    const values = bars.map(x => x.price);
+    const closes = primary.map(x => x.c);
+    const i = closes.length-1;
+
+    const returns = values.slice(1).map(
+        (x,j) => Math.log(x/values[j])
+    );
+
+    const slow = stdev(
+        returns.slice(-CFG.volLength)
+    );
+
+    const fast = stdev(returns.slice(-10));
+
+    const volOK = slow>0 &&
+        fast/slow<=CFG.maxVolRatio;
+
+    const p = [bar.a.c,bar.b.c,bar.c.c];
+    const spread = Math.max(...p)-Math.min(...p);
+
+    const allAbove = p.every(x => x>target);
+    const allBelow = p.every(x => x<target);
+
+    const agree =
+        spread/price*100<=CFG.maxGap &&
+        (allAbove || allBelow);
+
+    const sigma = Math.max(slow,fast)*price;
+
+    const uncertainty = Math.sqrt(
+        sigma**2*Math.max(remaining/60,0.1) +
+        CFG.basisError**2 +
+        (spread/2)**2
+    );
+
+    const raw = Math.max(0.02,Math.min(
+        0.98,cdf((price-target)/uncertainty)
+    ));
+
+    const yes = Math.max(0,raw-CFG.safety);
+    const no = Math.max(0,1-raw-CFG.safety);
+
+    const maxPrice = p => Math.max(
+        0,Math.floor(
+            (p-CFG.fee-CFG.edge)*100
+        )/100
+    );
+
+    const maxYes = maxPrice(yes);
+    const maxNo = maxPrice(no);
+
+    const e9 = emaSeries(closes,9);
+    const e21 = emaSeries(closes,21);
+    const e50 = emaSeries(closes,50);
+
+    const rsi = rsiSeries(closes,14)[i];
+    const atr = atrSeries(primary,14)[i];
+
+    const momentum =
+        price-values[values.length-4];
+
+    const day =
+        Math.floor(bar.t/86400)*86400;
+
+    const daily = primary.filter(
+        x => x.t>=day
+    );
+
+    if (!daily.length || daily[0].t!==day) {
+        throw new Error("Incomplete daily VWAP");
+    }
+
+    let volume=0;
+    let weighted=0;
+
+    for (const x of daily) {
+        volume+=x.v;
+        weighted+=(x.h+x.l+x.c)/3*x.v;
+    }
+
+    const vwap = weighted/volume;
+
+    let bull=0;
+    let bear=0;
+
+    bull+=allAbove?25:0;
+    bull+=e9[i]>e21[i] &&
+        e21[i]>e50[i]?20:0;
+    bull+=momentum>0?15:0;
+    bull+=rsi>=52 && rsi<=78?10:0;
+    bull+=bar.a.c>vwap?10:0;
+    bull+=e9[i]>e9[i-2]?10:0;
+    bull+=volOK?10:0;
+
+    bear+=allBelow?25:0;
+    bear+=e9[i]<e21[i] &&
+        e21[i]<e50[i]?20:0;
+    bear+=momentum<0?15:0;
+    bear+=rsi<=48 && rsi>=22?10:0;
+    bear+=bar.a.c<vwap?10:0;
+    bear+=e9[i]<e9[i-2]?10:0;
+    bear+=volOK?10:0;
+
+    const shock =
+        Math.abs(bar.a.c-bar.a.o)>atr*2;
+
+    const zones = buildZones(
+        data.htf,primary,bar.t
+    );
+
+    const nearSupply = zones.supply.some(
+        z => bar.a.c>=z.bottom-atr*0.5 &&
+             bar.a.c<=z.top
+    );
+
+    const nearDemand = zones.demand.some(
+        z => bar.a.c<=z.top+atr*0.5 &&
+             bar.a.c>=z.bottom
+    );
+
+    const base = agree && volOK && !shock &&
+        elapsed>=CFG.entryMinute*60 &&
+        remaining>=CFG.lateCutoff;
+
+    return {
+        windowStart,target,price,
+        yes,no,maxYes,maxNo,
+        bull,bear,agree,volOK,
+        nearSupply,nearDemand,
+        bullReady:base && allAbove &&
+            yes>=CFG.minProb &&
+            bull>=CFG.minScore &&
+            !nearSupply && maxYes>0,
+        bearReady:base && allBelow &&
+            no>=CFG.minProb &&
+            bear>=CFG.minScore &&
+            !nearDemand && maxNo>0
+    };
+}
+
+async function monitor() {
+    if (!running || busy) return;
+
+    busy=true;
+    const session=generation;
+
+    try {
+        const data=await feeds();
+
+        if (!running ||
+            session!==generation) return;
+
+        const bars=data.merged;
+        const bar=bars[bars.length-1];
+        const now=Math.floor(Date.now()/1000);
+
+        if (!bar || now-bar.t-60>45) {
+            throw new Error("Stale price feeds");
+        }
+
+        if (bar.t===lastBar) return;
+
+        const current=evaluate(data,bar);
+
+        const previousBar=bars[bars.length-2];
+
+        if (bar.t-previousBar.t!==60) {
+            throw new Error("Missing previous candle");
+        }
+
+        const previous=evaluate(
+            data,previousBar
+        );
+
+        lastBar=bar.t;
+
+        $("price").textContent=
+            "$"+current.price.toFixed(2);
+
+        $("target").textContent=
+            "$"+current.target.toFixed(2);
+
+        $("yes").textContent=
+            (current.yes*100).toFixed(1)+"%";
+
+        $("no").textContent=
+            (current.no*100).toFixed(1)+"%";
+
+        $("quality").textContent=
+            current.bull+" / "+current.bear;
+
+        $("feeds").textContent=
+            current.agree?"AGREE":"BLOCKED";
+
+        $("vol").textContent=
+            current.volOK?"NORMAL":"BLOCKED";
+
+        $("zones").textContent=
+            current.nearSupply?"NEAR SUPPLY":
+            current.nearDemand?"NEAR DEMAND":
+            "CLEAR";
+
+        $("max").textContent=
+            "$"+current.maxYes.toFixed(2)+
+            " / $"+current.maxNo.toFixed(2);
+
+        $("status").textContent=
+            "Monitoring | Candle closed "+
+            new Date((bar.t+60)*1000)
+                .toLocaleTimeString();
+
+        const sameWindow=
+            previous.windowStart===
+            current.windowStart;
+
+        const liveRemaining=
+            current.windowStart+900-now;
+
+        if (sentWindow===current.windowStart) {
+            verdict(
+                "SIGNAL ALREADY SENT","#333344"
+            );
+            return;
+        }
+
+        const up=sameWindow &&
+            previous.bullReady &&
+            current.bullReady;
+
+        const down=sameWindow &&
+            previous.bearReady &&
+            current.bearReady;
+
+        if ((!up && !down) ||
+            liveRemaining<CFG.lateCutoff) {
+            verdict("WAIT — NO SIGNAL","#333344");
+            return;
+        }
+
+        if (!running ||
+            session!==generation) return;
+
+        const side=up?"YES":"NO";
+
+        const probability=
+            up?current.yes:current.no;
+
+        const quality=
+            up?current.bull:current.bear;
+
+        const max=
+            up?current.maxYes:current.maxNo;
+
+        sentWindow=current.windowStart;
+
+        verdict(
+            "PAPER SIGNAL: "+side,
+            up?"#166534":"#991b1b"
+        );
+
+        const message=
+            "BUCKO ORACLE V6 SYNC\n"+
+            "PAPER SIGNAL: "+side+"\n"+
+            "Model: "+
+                (probability*100).toFixed(1)+"%\n"+
+            "Quality: "+quality+"/100\n"+
+            "Theoretical max: $"+
+                max.toFixed(2)+"\n"+
+            "Proxy target: $"+
+                current.target.toFixed(2)+"\n"+
+            "BTC: $"+
+                current.price.toFixed(2)+"\n"+
+            "Expires: "+
+                new Date(
+                    (current.windowStart+900)*1000
+                ).toLocaleTimeString()+"\n"+
+            "Experimental model. Paper test only.";
+
+        try {
+            await telegram(message);
+            count++;
+            $("count").textContent=count;
+            log(side+" notification sent");
+        } catch {
+            log("Signal detected; notification failed");
+        }
+
+    } catch (error) {
+        if (running && session===generation) {
+            verdict("DATA ERROR — WAIT","#92400e");
+            $("status").textContent=error.message;
+            log("Data check failed. No signal.");
+        }
+    } finally {
+        busy=false;
+    }
+}
+
+function start() {
+    if (running) return;
+
+    if (!$("token").value.trim() ||
+        !$("chat").value.trim()) {
+        log("Enter Telegram credentials");
         return;
     }
 
-    status.textContent = "Sending...";
+    running=true;
+    generation++;
+    lastBar=-1;
 
-    try {
-        const response = await fetch(
-            "https://api.telegram.org/bot" + token + "/sendMessage",
-            {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json"
-                },
-                body: JSON.stringify({
-                    chat_id: chat,
-                    text: "BUCKO ORACLE: Test notification successful. This is not a real trading signal."
-                })
-            }
-        );
+    verdict("CONNECTING","#333344");
+    $("status").textContent="Loading price feeds";
 
-        const data = await response.json();
+    monitor();
+    timer=setInterval(monitor,20000);
 
-        status.textContent = data.ok
-            ? "CONNECTED SUCCESSFULLY"
-            : "Connection failed";
-
-    } catch {
-        status.textContent = "Network connection failed";
-    }
+    log("Monitoring started");
 }
-</script>
 
+function stop() {
+    running=false;
+    generation++;
+    clearInterval(timer);
+
+    verdict("OFFLINE","#333344");
+    $("status").textContent="Monitoring stopped";
+
+    log("Monitoring stopped");
+}
+
+setInterval(() => {
+    const now=Math.floor(Date.now()/1000);
+    const left=900-now%900;
+
+    $("clock").textContent=
+        String(Math.floor(left/60)).padStart(2,"0")+
+        ":"+
+        String(left%60).padStart(2,"0");
+},1000);
+
+</script>
 </body>
 </html>
